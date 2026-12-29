@@ -1,0 +1,12 @@
+[project]
+name = "my-first-llm-v2"
+version = "0.2.0"
+description = "End-to-end scratch LLM in pure JAX: mHC + Engram N-gram lookup + sequential MTP pretraining, masked SFT, Dr.GRPO verifiable RL, batched KV-cache inference, and streaming tool-use web chat."
+requires-python = ">=3.12"
+dependencies = [
+    "jax[cuda13]>=0.12.1",
+    "matplotlib>=3.11.2",
+    "numpy>=2.5.5",
+    "pyarrow>=26.0.1",
+    "regex>=2026.12.19",
+]

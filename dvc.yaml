@@ -1,0 +1,312 @@
+stages:
+  # Shard 6542 is held out for validation; NVIDIA's original license is CC BY-NC 4.0.
+  climbmix:
+    cmd: >-
+      uvx --from huggingface_hub hf download karpathy/climbmix-400b-shuffle
+      --repo-type dataset --max-workers 8
+      --revision 915333b4f8b8684f39aeaafea600fea6f43fb703
+      --include "shard_000*.parquet"
+      --include "shard_001[0-5]*.parquet"
+      --include "shard_0016[0-3].parquet"
+      --include "shard_06542.parquet"
+      --local-dir data/climbmix
+    outs:
+      - data/climbmix: {cache: false, persist: true}
+
+  # License: ODC-By.
+  fineweb-edu:
+    cmd: >-
+      uvx --from huggingface_hub hf download HuggingFaceFW/fineweb-edu
+      --repo-type dataset --max-workers 8
+      --revision 87f09149ef4734204d70ed1d046ddc9ca3f2b8f9
+      --include "sample/10BT/*.parquet"
+      --local-dir data/fineweb-edu-10BT
+    outs:
+      - data/fineweb-edu-10BT: {cache: false, persist: true}
+
+  # Programming-focused web text; license: ODC-By.
+  eai-code:
+    cmd: >-
+      uvx --from huggingface_hub hf download EssentialAI/eai-taxonomy-code-w-dclm-100b-sample
+      --repo-type dataset --max-workers 8
+      --revision 17161c00c2618d453389306ed0935e5ae3bd4b69
+      --include "data/train-0000*-of-01386.parquet"
+      --local-dir data/eai-code
+    outs:
+      - data/eai-code: {cache: false, persist: true}
+
+  # The vocabulary is fixed once pretraining starts; special tokens are reserved for later stages.
+  tokenizer:
+    cmd: >-
+      uv run scripts/train_tokenizer.py
+      --input data/climbmix data/fineweb-edu-10BT data/eai-code
+      --chars-per-input 600000000
+      --vocab-size 32768
+      --special-tokens "<|bos|>" "<|user_start|>" "<|user_end|>"
+      "<|assistant_start|>" "<|assistant_end|>" "<|python_start|>" "<|python_end|>"
+      "<|output_start|>" "<|output_end|>" "<|system_start|>" "<|system_end|>"
+      "<|think_start|>" "<|think_end|>" "<|reserved_0|>" "<|reserved_1|>" "<|reserved_2|>"
+      --workers 32
+      --output tokenizer.json
+    deps:
+      - scripts/train_tokenizer.py
+      - scripts/bpe.py
+      - data/climbmix
+      - data/fineweb-edu-10BT
+      - data/eai-code
+    outs:
+      - tokenizer.json: {cache: false}
+
+  # Each dataset becomes train.bin and val.bin of token ids; the named file is held out for validation.
+  tokenize:
+    foreach:
+      climbmix: {input: data/climbmix, val: shard_06542.parquet}
+      fineweb-edu: {input: data/fineweb-edu-10BT, val: sample/10BT/013_00000.parquet}
+      eai-code: {input: data/eai-code, val: data/train-00009-of-01386.parquet}
+    do:
+      cmd: >-
+        uv run scripts/tokenize_data.py
+        --input ${item.input}
+        --val-file ${item.val}
+        --tokenizer tokenizer.json
+        --workers 32
+        --output data/tokens/${key}
+      deps:
+        - scripts/tokenize_data.py
+        - scripts/bpe.py
+        - tokenizer.json
+        - ${item.input}
+      outs:
+        - data/tokens/${key}: {cache: false}
+
+  # Two parts code, one part text, shuffled by document, for continuing a pretrained model.
+  # Half the text is new (fineweb-edu) and half is from the start of the pretraining data, which limits forgetting.
+  mix:
+    cmd: >-
+      uv run scripts/mix_tokens.py
+      --inputs data/tokens/eai-code data/tokens/fineweb-edu data/tokens/climbmix
+      --train-tokens 733574661 183393665 183393665
+      --val-tokens 4194304 1048576 1048576
+      --tokenizer tokenizer.json
+      --seed 0
+      --output data/tokens/code-mix
+    deps:
+      - scripts/mix_tokens.py
+      - scripts/train.py
+      - scripts/tokenize_data.py
+      - scripts/bpe.py
+      - tokenizer.json
+      - data/tokens/eai-code
+      - data/tokens/fineweb-edu
+      - data/tokens/climbmix
+    outs:
+      - data/tokens/code-mix: {cache: false}
+
+  # Muon updates the block matrices and Adam everything else.
+  # tiny is for trying every stage end to end; full is the real model, trained on one pass over ClimbMix.
+  pretrain:
+    foreach:
+      tiny:
+        data: data/tokens/climbmix
+        num_layers: 6
+        num_heads: 3
+        width: 384
+        context_len: 1024
+        rotary_base: 1024
+        attention_scale: 0.12
+        start: scratch
+        batch_size: 32
+        accumulate: 2
+        steps: 10925
+        matrix_lr: 0.025
+        embedding_lr: 0.7
+        head_lr: 0.004
+        vector_lr: 0.015
+        muon_weight_decay: 0.05
+        adam_weight_decay: 0.001
+        grad_clip: 1.0
+        warmup_steps: 0
+        cooldown_steps: 7648
+        log_every: 25
+        eval_every: 500
+        val_tokens: 4194304
+        seed: 0
+        checkpoint_every: 2500
+      full:
+        data: data/tokens/climbmix
+        num_layers: 20
+        num_heads: 8
+        width: 1024
+        context_len: 1024
+        rotary_base: 1024
+        attention_scale: 0.12
+        start: scratch
+        batch_size: 8
+        accumulate: 8
+        steps: 137219
+        matrix_lr: 0.025
+        embedding_lr: 0.7
+        head_lr: 0.004
+        vector_lr: 0.015
+        muon_weight_decay: 0.05
+        adam_weight_decay: 0.001
+        grad_clip: 1.0
+        warmup_steps: 0
+        cooldown_steps: 96053
+        log_every: 25
+        eval_every: 1000
+        val_tokens: 4194304
+        seed: 0
+        checkpoint_every: 2000
+    do:
+      cmd: >-
+        uv run scripts/train.py
+        --data ${item.data}
+        --data-weights 1.0
+        --tokenizer tokenizer.json
+        --output data/models/${key}
+        --num-layers ${item.num_layers}
+        --num-heads ${item.num_heads}
+        --width ${item.width}
+        --residual-streams 1
+        --engram-slots 0
+        --mtp-tokens 1
+        --mtp-weight 0.0
+        --context-len ${item.context_len}
+        --rotary-base ${item.rotary_base}
+        --attention-scale ${item.attention_scale}
+        --start ${item.start}
+        --batch-size ${item.batch_size}
+        --accumulate ${item.accumulate}
+        --steps ${item.steps}
+        --precision bfloat16
+        --attention cudnn
+        --block-memory keep
+        --matrix-lr ${item.matrix_lr}
+        --embedding-lr ${item.embedding_lr}
+        --head-lr ${item.head_lr}
+        --vector-lr ${item.vector_lr}
+        --muon-weight-decay ${item.muon_weight_decay}
+        --adam-weight-decay ${item.adam_weight_decay}
+        --grad-clip ${item.grad_clip}
+        --warmup-steps ${item.warmup_steps}
+        --cooldown-steps ${item.cooldown_steps}
+        --log-every ${item.log_every}
+        --eval-every ${item.eval_every}
+        --val-tokens ${item.val_tokens}
+        --seed ${item.seed}
+        --checkpoint data/checkpoints/${key}.npz
+        --checkpoint-every ${item.checkpoint_every}
+      deps:
+        - scripts/train.py
+        - scripts/model.py
+        - scripts/optim.py
+        - scripts/bpe.py
+        - tokenizer.json
+        - ${item.data}
+      outs:
+        - data/models/${key}: {cache: false}
+
+  # The full model continues on the code mix at twice the context length.
+  # Attention is sharper by (1 + 0.1 ln 2)^2 and the learning rates are a twentieth of pretraining's, falling to zero.
+  code-pass:
+    cmd: >-
+      uv run scripts/train.py
+      --data data/tokens/code-mix
+      --data-weights 1.0
+      --tokenizer tokenizer.json
+      --output data/models/full-code
+      --num-layers 20
+      --num-heads 8
+      --width 1024
+      --residual-streams 1
+      --engram-slots 0
+      --mtp-tokens 1
+      --mtp-weight 0.0
+      --context-len 2048
+      --rotary-base 1024
+      --attention-scale 0.1372
+      --start data/models/full
+      --batch-size 4
+      --accumulate 8
+      --steps 16790
+      --precision bfloat16
+      --attention cudnn
+      --block-memory keep
+      --matrix-lr 0.00125
+      --embedding-lr 0.035
+      --head-lr 0.0002
+      --vector-lr 0.00075
+      --muon-weight-decay 0.05
+      --adam-weight-decay 0.001
+      --grad-clip 1.0
+      --warmup-steps 50
+      --cooldown-steps 16740
+      --log-every 25
+      --eval-every 500
+      --val-tokens 4194304
+      --seed 0
+      --checkpoint data/checkpoints/full-code.npz
+      --checkpoint-every 1000
+    deps:
+      - scripts/train.py
+      - scripts/model.py
+      - scripts/optim.py
+      - scripts/bpe.py
+      - tokenizer.json
+      - data/tokens/code-mix
+      - data/models/full
+    outs:
+      - data/models/full-code: {cache: false}
+
+  # Frontier v2 pretraining: mHC(4) + Engram(128K) + MTP(2) on zero-copy 50/30/20 text+code streams at 2,048 context.
+  full-v2:
+    cmd: >-
+      XLA_PYTHON_CLIENT_MEM_FRACTION=0.90 uv run scripts/train.py
+      --data data/tokens/climbmix data/tokens/fineweb-edu data/tokens/eai-code
+      --data-weights 0.50 0.30 0.20
+      --tokenizer tokenizer.json
+      --output data/models/full-v2
+      --num-layers 20
+      --num-heads 8
+      --width 1024
+      --residual-streams 4
+      --engram-slots 131072
+      --mtp-tokens 2
+      --mtp-weight 0.3
+      --context-len 2048
+      --rotary-base 2048
+      --attention-scale 0.1372
+      --start scratch
+      --batch-size 2
+      --accumulate 16
+      --steps 137219
+      --precision bfloat16
+      --attention cudnn
+      --block-memory keep
+      --matrix-lr 0.025
+      --embedding-lr 0.7
+      --head-lr 0.004
+      --vector-lr 0.015
+      --muon-weight-decay 0.05
+      --adam-weight-decay 0.001
+      --grad-clip 1.0
+      --warmup-steps 500
+      --cooldown-steps 96053
+      --log-every 25
+      --eval-every 500
+      --val-tokens 4194304
+      --seed 0
+      --checkpoint data/checkpoints/full-v2.npz
+      --checkpoint-every 1000
+    deps:
+      - scripts/train.py
+      - scripts/model.py
+      - scripts/optim.py
+      - scripts/bpe.py
+      - tokenizer.json
+      - data/tokens/climbmix
+      - data/tokens/fineweb-edu
+      - data/tokens/eai-code
+    outs:
+      - data/models/full-v2: {cache: false}

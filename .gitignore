@@ -1,0 +1,15 @@
+# Datasets, tokenized binaries, checkpoints, and trained weights
+/data/
+
+# Local Python environment
+/.venv/
+
+# Python bytecode and caches
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Stray binaries or temporary plots
+*.npz
+*.bin
+*.log
