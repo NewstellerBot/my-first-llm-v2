@@ -36,7 +36,7 @@ from math_env import (
     load_gsm8k_problems,
     score_math_response,
 )
-from model import ATTENTION_BACKENDS, forward, load
+from model import ATTENTION_BACKENDS, build_engram_canon_map, engram_slots_of, forward, load
 from train import (
     CONFIG_FILE,
     FLASH_BACKEND,
@@ -446,7 +446,7 @@ def _eval_code(engine, tokenizer, rows, args, stop_tokens):
     }
 
 
-def _eval_lm(params, config, climbmix_tokens, code_tokens, args):
+def _eval_lm(params, config, climbmix_tokens, code_tokens, args, engram_canon=None):
     """Compute 1,024-token held-out cross-entropy loss on 262,144 tokens of climbmix and code splits."""
     dtype = PRECISIONS[args.precision]
     num_heads = int(config["num_heads"])
@@ -458,7 +458,7 @@ def _eval_lm(params, config, climbmix_tokens, code_tokens, args):
     @jax.jit
     def batch_loss(p, x, y):
         """Compute mean next-token cross-entropy over one (batch, context_len) block."""
-        scores = forward(p, x, num_heads, dtype, args.attention, rotary_base, attention_scale)
+        scores = forward(p, x, num_heads, dtype, args.attention, rotary_base, attention_scale, engram_canon)
         target = jnp.take_along_axis(scores, y[..., None], axis=-1)[..., 0]
         return jnp.mean(jax.nn.logsumexp(scores, axis=-1) - target)
 
@@ -736,7 +736,8 @@ def main():
     if args.code_n > 0 and code_rows is not None:
         summary["code"] = _eval_code(engine, tokenizer, code_rows, args, stop_tokens)
 
-    summary["lm"] = _eval_lm(params, config, climbmix_tokens, code_tokens, args)
+    engram_canon = build_engram_canon_map(tokenizer) if engram_slots_of(params) > 0 else None
+    summary["lm"] = _eval_lm(params, config, climbmix_tokens, code_tokens, args, engram_canon)
     summary["samples"] = _eval_samples(engine, tokenizer, args, stop_tokens, tool_tokens)
     summary["meta"]["elapsed_seconds"] = round(time.perf_counter() - started, TIME_DIGITS)
 

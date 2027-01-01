@@ -11,12 +11,12 @@ It covers the entire modern frontier stack from BPE tokenizer training to live t
    - **Muon + AdamW Optimizer (`scripts/optim.py`)** — Newton-Schulz orthogonalized Muon for 2D trunk/Engram-projection/MTP matrices; AdamW for embeddings, output head, sparse Engram tables, mHC routers, and 1D gains/biases.
    - **Zero-Copy Multi-Source Weighted Streaming** — memmaps multiple `.bin` corpora directly with smooth weighted round-robin, phase-shifted multi-epoch wrapping, per-source validation logging, and bit-exact (`0.00e+00`) checkpoint resume.
 2. **Weight Surgery & Masked SFT (`scripts/repair_weights.py`, `scripts/prepare_sft.py`, `scripts/sft.py`)**
-   - Weight-space repair for unused special tokens, dead ReLU² MLP neurons, and extreme RMSNorm gains.
+   - Weight-space repair for unused special tokens, dead ReLU² MLP neurons, and extreme RMSNorm gains (works across both v1 1-stream and v2 mHC + Engram + MTP models).
    - Assistant-only loss-masked SFT packing (`SmolTalk`, `GSM8K`, `ARC`, `CodeAct`, `OpenCodeInstruct`, `OpenTraces`, `OpenThoughts`, procedural Python-tool math, and pretraining replay).
 3. **Verifiable RL (`scripts/rl_grpo.py`, `scripts/rl_code.py`, `scripts/math_env.py`, `scripts/hard_math_env.py`)**
    - **Dr.GRPO / GRPO** with per-sequence token-mean normalization (preventing length-imbalanced NLL collapse), centered advantages, tight KL anchoring, live in-loop Python tool execution, and isolated 16-worker unit-test sandboxing.
 4. **Fast Batched KV-Cache Inference & Web Chat (`scripts/infer.py`, `scripts/chat.py`, `scripts/chat_ui.html`)**
-   - `jax.lax.fori_loop` KV-cached engine with buffer donation, full mHC + Engram support, and an AST-whitelisted Python sandbox (**489 tok/s** at `bs=1`, **14,812 tok/s** at `bs=128` on 319M).
+   - `jax.lax.fori_loop` KV-cached engine with buffer donation, full mHC + Engram support, and an AST-whitelisted Python sandbox (**489 tok/s** `bs=1` / **14,812 tok/s** `bs=128` on 319M v1; **248 tok/s** `bs=1` on 612M `mHC(4)+Engram(128K)` v2).
    - Zero-dependency streaming web chat UI (desktop + mobile bottom-sheet controls, checkpoint switcher, live tool-execution cards).
 5. **Live Terminal Observability (`scripts/plot.py`)**
    - Live training dashboard rendered directly inside terminals supporting the Kitty graphics protocol (e.g., `rex`, Kitty, Ghostty).
@@ -25,26 +25,31 @@ It covers the entire modern frontier stack from BPE tokenizer training to live t
 
 ## Headline Results (Single RTX 4090)
 
-### Frontier Pretraining v2 (`mHC(4) + Engram + MTP(2)`)
-- **Controlled `tiny` ablation (131.1M mixed ClimbMix + FineWeb-Edu + EAI-Code tokens, pure 1-token `val_loss`)**:
-  - `baseline` (35.8M): `3.7032`
-  - `+ mHC(4)`: `3.6702` (`-0.0330`)
-  - `+ Engram(32K)`: `3.6627` (`-0.0405`, `-4.5%` speed)
-  - `+ MTP(2, w=0.3)`: `3.6927` (`-0.0105`)
-  - **`mHC(4) + Engram(64K) + MTP(2)`** (89.6M): **`3.5902`** (**`-0.1130` nats**, super-additive synergy across all 3 domains)
-- **Full-scale `full-v2`** (`20L × 8H × 1024W`, `mHC(4) + Engram(128K) + MTP(2)`, `612.4M` total / `329.3M` active params, native `ctx=2048`, zero-copy `50%` ClimbMix / `30%` FineWeb-Edu / `20%` EAI-Code, `23,616 tok/s`):
-  - At step 52,500 (`3.44B` tokens): **`val_climbmix = 3.1383`** vs previous `full` baseline `3.3798` (**`-0.242` nats** at equal tokens), `val_eai-code = 2.7569`.
-  - At step 64,500 (`4.23B` tokens, 47% through 9B schedule): **`val_loss = 3.0480`** (`climbmix 3.0917`, `fineweb-edu 3.1992`, `eai-code 2.7127`).
+### 1. Completed Frontier Pretraining v2 (`mHC(4) + Engram(128K) + MTP(2)`)
+- **Controlled `tiny` ablation (131.1M mixed tokens, pure 1-token `val_loss`)**: `baseline` `3.7032` → `+ mHC(4)` `3.6702` → `+ Engram(32K)` `3.6627` → **`mHC(4) + Engram(64K) + MTP(2)` `3.5902`** (**`-0.1130` nats**, super-additive synergy across all 3 domains).
+- **Completed `full-v2` (108.9h, 137,219 steps / `8.99B` tokens, `612.4M` total / `329.3M` active params, native `ctx=2048`, zero-copy `50/30/20` ClimbMix / FineWeb-Edu / EAI-Code, `23,614 tok/s`)** — beats both v1 `full` (`9.0B`) and `full-code` (`10.1B`) on **every single domain** (apples-to-apples 2.1M-token evals):
 
-### Post-Training, Inference & Verifiable RL (319M v1 Base)
-- **Inference speedup**: `78.4 tok/s` (`generate.py`) → **`489 tok/s`** (`bs=1`, **6.2×** latency) and **`14,812 tok/s`** (`bs=128`, **189×** throughput) in `scripts/infer.py`.
-- **Verifiable RL (`rl_champion`)**:
-  - L1–L4 Python-tool arithmetic (`PyMath-200`): **`0.0% → 100.0%`** *(also achieved **`0% → 100%` pure zero-shot RL** in 60 steps without any arithmetic SFT)*
-  - L5–L7 multi-step programmatic Python math (`HardMath-150`): **`2.7% → 94.7%`** (`98.7%` single-task)
-  - Held-out `OpenCodeInstruct` unit tests (`200` problems): **`0.0% → 38.5%`** (`42.5%` pure code SFT)
-  - Full `GSM8K` test set (`1,319` problems): **`4.40%`** (**2.8×** causal lift from live Python tool use, `97.6%` tool call rate)
+| Model | Tokens | `climbmix @ 1k` | `climbmix @ 2k` | `fineweb-edu` | `eai-code` | `code-mix` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `full` (`319M`, 100% ClimbMix) | `9.0B` | `2.7937` | — | `2.9687` | `3.3124` | `3.1360` |
+| `full-code` (`319M`, +1.1B CodeMix) | `10.1B` | `2.8504` | `2.8011` | `2.9336` | `2.3931` | `2.5291` |
+| **`full-v2` (`612M` / `329M-act`)** | **`9.0B`** | **`2.7114`** | **`2.6637`** | **`2.7740`** | **`2.3423`** | **`2.4440`** |
 
-See **[docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)** for full tables, ablations, failure-mode postmortems, and verbatim model transcripts.
+### 2. Post-Training & Verifiable Dr.GRPO RL (`v2_rl_champion` vs `v1 rl_champion`)
+Applying `repair_weights.py` → masked SFT (`ds_full_traces` + reasoning cold-start) → 150-step unified `all_math` Dr.GRPO (`kl=0.08`, `format_bonus=0.0`):
+
+| Benchmark | `v1 rl_champion` (`319M`, `10.1B` pretrain) | **`v2_rl_champion` (`full-v2`, `9.0B` pretrain)** |
+| :--- | :---: | :---: |
+| **PyMath L1–L4 (200)** | `100.0%` *(also `0%→100%` zero-shot RL)* | **`100.0%` (200/200, 100% tool ok)** |
+| **HardMath L5–L7 (150)** | `94.7%` (142/150) | **`97.3%` (146/150; `50/50` on L7!)** |
+| **GSM8K Full (1,319)** | `4.40%` (58/1,319; `2.8×` tool lift) | **`4.93%` (65/1,319; `4.65×` tool lift, `93%` tool ok)** |
+| **ARC Avg (400)** | `25.8%` | **`27.5%`** *(Easy `31.0%`)* |
+| **OpenCodeInstruct (200)** | **`38.5%`** (`42.5%` pure code SFT) | `34.5%` *(no extra `full-code` tail pass)* |
+| **ClimbMix LM Val (`@1k`)** | `3.2486` | **`2.9299` (`-0.319` nats less forgetting!)** |
+
+- **Inference speedup**: `78.4 tok/s` (`generate.py`) → **`489 tok/s`** (`bs=1`, **6.2×** latency) and **`14,812 tok/s`** (`bs=128`, **189×** throughput) on 319M v1; **`248.2 tok/s`** (`bs=1`) on 612M `mHC(4)+Engram(128K)` v2.
+
+See **[docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)** for full tables, ablations, weight-health audits, failure-mode postmortems, and verbatim model transcripts.
 
 ---
 
@@ -155,14 +160,14 @@ uv run scripts/rl_grpo.py --help
 ```bash
 # CLI batched KV-cached generation with live Python tool execution
 uv run scripts/infer.py \
-  --model data/models/rl_champion --tokenizer tokenizer.json \
+  --model data/models/v2_rl_champion --tokenizer tokenizer.json \
   --prompt "Compute: 234 / 23 + 2 - 2/sqrt(2)" \
   --max-tokens 256 --batch-size 1 --temperature 0.0 --top-k 1 --seed 0 \
   --precision bfloat16 --attention cudnn --python-tool on --max-tool-calls 4
 
 # Streaming web chat UI (accessible locally or over Tailscale via --host 0.0.0.0)
 uv run scripts/chat.py \
-  --model data/models/rl_champion \
+  --model data/models/v2_rl_champion \
   --models-root data/models \
   --tokenizer tokenizer.json \
   --host 127.0.0.1 --port 8765 --max-len 2048 \

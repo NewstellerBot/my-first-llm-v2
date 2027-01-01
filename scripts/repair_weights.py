@@ -8,6 +8,7 @@ import sys
 import zipfile
 from pathlib import Path
 
+import jax
 import numpy as np
 
 from bpe import Tokenizer
@@ -23,6 +24,8 @@ TOGGLE_CHOICES = (YES, NO)
 TOKEN_NOISE_SCALE = 0.1
 # Lower bound on gain magnitude when folding RMSNorm gains into downstream matrices.
 MIN_GAIN = 1e-6
+# Dummy RNG seed used solely to trace expected parameter shapes without allocating weights.
+SHAPE_SEED = 0
 # Storage and high-precision compute dtypes for weight repairs.
 WEIGHT_DTYPE = np.float32
 COMPUTE_DTYPE = np.float64
@@ -36,36 +39,14 @@ TOKENIZER_ERRORS = (OSError, json.JSONDecodeError, KeyError, TypeError, ValueErr
 WEIGHTS_ERRORS = (OSError, EOFError, KeyError, ValueError, zipfile.BadZipFile)
 
 
-def expected_shapes(vocab_size, num_layers, width):
+def expected_shapes(vocab_size, num_layers, width, num_streams, engram_slots, mtp_tokens):
     """Return the exact array shape expected for every flattened weight name."""
-    hidden = model.MLP_RATIO * width
-    shapes = {
-        "embedding": (vocab_size, width),
-        "embedding_gain": (width,),
-        "head_gain": (width,),
-        "head": (width, vocab_size),
-        "head_bias": (vocab_size,),
-    }
-    block_shapes = {
-        "attention_gain": (width,),
-        "query": (width, width),
-        "query_bias": (width,),
-        "key": (width, width),
-        "key_bias": (width,),
-        "value": (width, width),
-        "value_bias": (width,),
-        "output": (width, width),
-        "output_bias": (width,),
-        "mlp_gain": (width,),
-        "expand": (width, hidden),
-        "expand_bias": (hidden,),
-        "shrink": (hidden, width),
-        "shrink_bias": (width,),
-    }
-    for index in range(num_layers):
-        for name, shape in block_shapes.items():
-            shapes[f"{model.BLOCK_PREFIX}{index}.{name}"] = shape
-    return shapes
+    shaped = jax.eval_shape(
+        lambda: model.flatten(
+            model.init(jax.random.key(SHAPE_SEED), vocab_size, num_layers, width, num_streams, engram_slots, mtp_tokens)
+        )
+    )
+    return {name: tuple(array.shape) for name, array in shaped.items()}
 
 
 def load_weights(path, shapes):
@@ -208,7 +189,10 @@ def main():
         fail(f"the tokenizer has {len(tokenizer.tokens)} tokens but the model config has {vocab_size}")
     num_layers = config["num_layers"]
     width = config["width"]
-    params = load_weights(weights_path, expected_shapes(vocab_size, num_layers, width))
+    num_streams = config.get("residual_streams", model.DEFAULT_STREAMS)
+    engram_slots = config.get("engram_slots", model.DEFAULT_ENGRAM_SLOTS)
+    mtp_tokens = config.get("mtp_tokens", model.DEFAULT_MTP_TOKENS)
+    params = load_weights(weights_path, expected_shapes(vocab_size, num_layers, width, num_streams, engram_slots, mtp_tokens))
 
     rng = np.random.default_rng(args.seed)
     reset_ids = sorted(token_id for token, token_id in tokenizer.special_tokens.items() if token != BOS)
